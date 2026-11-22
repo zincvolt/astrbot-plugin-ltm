@@ -57,7 +57,7 @@ def _detect_root() -> Path:
 DECLARED_COMMANDS: dict[str, tuple[str, str]] = {
     "/记忆 <内容>": ("记一条长期记忆", "公开"),
     "/记忆 去重": ("立即跑一次全库记忆去重（大模型判重）", "管理"),
-    "/记忆 清理": ("立即清理已过期记忆（按槽位保质期软删）", "管理"),
+    "/记忆 清理": ("立即按槽位保质期清理过期记忆（标记后物理删除，删前归档）", "管理"),
     "/忘记 <关键词>": ("删除匹配的长期记忆", "公开"),
 }
 
@@ -155,7 +155,8 @@ CMD_CONFIG = Path(
 )
 
 # 「在打排位」「在赶稿」这类进行中的事很快过时，一直占着注入位还带误导。
-# 按 slot 设保质期（天），到期 superseded_by=-1 软删（与去重/FIFO 一致）。
+# 按 slot 设保质期（天），到期 superseded_by=-1 软删（与去重/FIFO 一致）；
+# 下一轮 purge 把它们从表里删掉，软删只是给注入过滤和人工核对留个窗口。
 # 没列出的槽位永不过期；无 slot 的老条目（dashboard 手工插的）按 "_" 键算。
 DEFAULT_EXPIRE_DAYS: dict[str, int] = {
     "activity": 3,      # 正在做的事，3 天就没参考价值了
@@ -171,9 +172,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extract_cooldown": 900,   # 私聊回复触发的最小间隔（秒）
     "max_tokens": 300,
     "third_party_scan": True,  # 第三方模式下是否也扫群历史（会产生 API 费用）
-    "expire_enabled": True,    # 自动清理已过期的记忆（软删）
+    "expire_enabled": True,    # 自动清理已过期的记忆（软删，打标记）
     "expire_days": DEFAULT_EXPIRE_DAYS,  # slot -> 保质期天数；缺失槽位永不过期
+    "purge_enabled": True,     # 软删标记过的过期记忆再物理删掉（写了归档，见 PURGE_LOG）
 }
+
+# 物理删除前的归档。软删只是打标记，行还留在表里；真删掉后就找不回来了，
+# 所以删之前把整行追加到一个 JSONL，事后还能按 id 手工恢复。
+PURGE_LOG = DATA_DIR / "ltm_purged.jsonl"
 
 # 本地模式的兜底端点；正常情况由 cmd_config.json 的 provider 配置决定
 FALLBACK_LLM = ("http://127.0.0.1:8080/v1", "sk-llm-7d41c9e2", "Grey-9B-Heretic")
@@ -415,6 +421,28 @@ def _cosine(a: list[float], b: list[float]) -> float:
     if na == 0.0 or nb == 0.0:
         return 0.0
     return dot / (na * nb)
+
+
+def _archive_purged(rows: list[tuple]) -> None:
+    """Append hard-deleted facts to ``PURGE_LOG`` so they can be restored.
+
+    Best effort: an unwritable archive must not block the cleanup, so failures
+    are logged and swallowed.  Each line is one JSON object; ``deleted_at``
+    keeps the file self-describing when read months later.
+
+    Args:
+        rows: ``(id, uid, text, value, slot, created, superseded_by, source)``.
+    """
+    keys = ("id", "uid", "text", "value", "slot", "created", "superseded_by", "source")
+    now = time.time()
+    try:
+        with PURGE_LOG.open("a", encoding="utf-8") as fp:
+            for row in rows:
+                rec = dict(zip(keys, row))
+                rec["deleted_at"] = now
+                fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning(f"[ltm] purge archive failed: {exc}")
 
 
 class Main(star.Star):
@@ -1090,8 +1118,11 @@ class Main(star.Star):
                 expired = await self._expire_once()
                 if expired:
                     logger.info(f"[ltm] auto expire: {expired} stale memory(ies)")
+                purged = await self._purge_expired()
+                if purged:
+                    logger.info(f"[ltm] auto purge: {purged} expired memory(ies) deleted")
             except Exception as exc:  # noqa: BLE001 - keep the loop alive
-                logger.warning(f"[ltm] auto expire failed: {exc}")
+                logger.warning(f"[ltm] auto expire/purge failed: {exc}")
             try:
                 stats = await self._dedup_once()
                 if stats["superseded"]:
@@ -1136,6 +1167,50 @@ class Main(star.Star):
         finally:
             con.close()
         return len(stale)
+
+    async def _purge_expired(self) -> int:
+        """Hard-delete memories already flagged expired (``superseded_by = -1``).
+
+        ``_expire_once`` only flips the marker, so dead rows pile up forever and
+        keep showing as 「（已过期）」.  Rows are copied to ``PURGE_LOG`` as JSONL
+        before deletion — the marker is reversible only up to this point, after
+        which an id can still be restored from the archive by hand.
+
+        Also sweeps merged rows whose target row no longer exists: they were
+        already dead (superseded by a duplicate) and the purge above can strand
+        them by deleting the row they point at.
+
+        Returns:
+            Number of rows actually removed from the table.
+        """
+        conf = load_settings()
+        if not conf.get("purge_enabled", True):
+            return 0
+        con = self._conn()
+        try:
+            # 先归档再删，同一个连接同一事务，避免"删了没归档"
+            dead = con.execute(
+                "SELECT id, uid, text, value, slot, created, superseded_by, source "
+                "FROM facts WHERE superseded_by = -1"
+            ).fetchall()
+            if dead:
+                _archive_purged(dead)
+                con.executemany("DELETE FROM facts WHERE id = ?", [(r[0],) for r in dead])
+            removed = len(dead)
+            # 被合并的行指向的目标行可能刚被删掉；多轮清悬空指针，直到没有
+            while True:
+                cur = con.execute(
+                    "DELETE FROM facts WHERE superseded_by > 0 "
+                    "AND superseded_by NOT IN (SELECT id FROM facts)"
+                )
+                n = cur.rowcount or 0
+                if n <= 0:
+                    break
+                removed += n
+            con.commit()
+        finally:
+            con.close()
+        return removed
 
     async def _dedup_once(self, limit: int = DEDUP_MAX_FACTS) -> dict:
         """Run one LLM-assisted dedup pass over live memories.
@@ -1368,8 +1443,12 @@ class Main(star.Star):
                 yield event.plain_result("这个指令只有管理员能用喵。")
                 return
             expired = await self._expire_once()
-            if expired:
-                yield event.plain_result(f"清理完成：压掉 {expired} 条过期记忆。")
+            purged = await self._purge_expired()
+            if expired or purged:
+                yield event.plain_result(
+                    f"清理完成：新标记 {expired} 条过期，"
+                    f"并从库里删掉 {purged} 条（已归档到 ltm_purged.jsonl）。"
+                )
             else:
                 yield event.plain_result("清理完成：没有过期的记忆。")
             return
