@@ -27,6 +27,7 @@ import re
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -154,15 +155,30 @@ CMD_CONFIG = Path(
     )
 )
 
+# 两种"死"必须分开，否则「周五要玩 X」会显示成「已过期」，根本没法排查：
+#   EXPIRED：按保质期到期（时间到了，事实本身失效）
+#   EVICTED：被同一个槽位的条数上限挤掉（它是新的，只是位置不够）
+EXPIRED = -1
+EVICTED = -2
+
 # 「在打排位」「在赶稿」这类进行中的事很快过时，一直占着注入位还带误导。
-# 按 slot 设保质期（天），到期 superseded_by=-1 软删（与去重/FIFO 一致）；
+# 按 slot 设保质期（天），到期 superseded_by=EXPIRED 软删；
 # 下一轮 purge 把它们从表里删掉，软删只是给注入过滤和人工核对留个窗口。
 # 没列出的槽位永不过期；无 slot 的老条目（dashboard 手工插的）按 "_" 键算。
+# 带 due（明确的未来日期）的条目不用这张表，见 _expire_once。
 DEFAULT_EXPIRE_DAYS: dict[str, int] = {
     "activity": 3,      # 正在做的事，3 天就没参考价值了
     "habit": 45,        # 长期习惯，一个半月没再提起就该淡出
+    "plan": 7,          # 说不清具体哪天、只说"过几天"的计划，一周兜底
     "_": 180,           # 无槽位的旧条目，半年兜底清一次
 }
+
+# 记忆分两类，注入时各占固定名额，避免「最近写了什么就只看到什么」：
+#   profile：长期成立的事实（住哪、是谁、养了什么、喜欢什么）
+#   event：有时效的事（在做什么、准备做什么、习惯）
+PROFILE_SLOTS = {"name", "age", "location", "identity", "pet", "relation",
+                 "like", "dislike"}
+EVENT_SLOTS = {"habit", "activity", "plan"}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
@@ -188,8 +204,12 @@ EMB_BASE = os.environ.get("LTM_EMB_BASE", "http://127.0.0.1:8097/v1").rstrip("/"
 EMB_MODEL = os.environ.get("LTM_EMB_MODEL", "bge-small-zh-v1.5")
 
 RECALL_TOP_K = 8
-RECALL_MIN_SCORE = 0.32
+RECALL_MIN_SCORE = 0.45     # 动态事件的相关性门槛；0.32 太松，闲聊几乎都能过
+RECALL_PROFILE_POOL = 60    # profile 参与打分的条数（不看时间，老事实也要能召到）
+RECALL_EVENT_DAYS = 14      # 动态事件只在这段时间内召回
 MAX_INJECTED = 4
+INJECT_PROFILE = 2          # 长期档案固定占 2 个位（住哪/是谁/养了什么）
+INJECT_EVENT = 2            # 时效事件固定占 2 个位（在做什么/最近在忙什么）
 INJECT_MAX_CHARS = 600      # 记忆块总长度上限（约 400 token，64K 上下文的 0.6%）
 INJECT_LINE_CHARS = 60      # 单条记忆截断长度
 MAX_FACT_CHARS = 120
@@ -206,11 +226,11 @@ DEDUP_EMB = 0.88            # 多值槽位：向量判重阈值
 # 单值槽位：一个 uid 每个槽只留一条 live 记忆，新值直接顶掉旧值
 SINGLE_SLOTS = {"name", "age", "location", "identity", "pet", "relation"}
 # 多值槽位：可以并存多条，靠相似度去重 + FIFO 上限
-MULTI_SLOTS = {"like", "dislike", "habit", "activity"}
+MULTI_SLOTS = {"like", "dislike", "habit", "activity", "plan"}
 SLOT_WHITELIST = SINGLE_SLOTS | MULTI_SLOTS
 
 # 这些槽位说的是「最近在干什么」，会过期，注入时必须带时间
-TIMED_SLOTS = {"activity", "habit"}
+TIMED_SLOTS = {"activity", "habit", "plan"}
 
 # 模型把值写成这些词等于没记
 USELESS_VALUES = {
@@ -239,6 +259,7 @@ SLOT_TEMPLATES = {
     "pet": "对方养了{value}",
     "relation": "对方的{value}",
     "activity": "对方{value}",
+    "plan": "对方计划{value}",
 }
 
 EXTRACT_PROMPT = """你在帮一个 QQ 群聊机器人维护它对某位群友的长期记忆。先给出已经记住的内容，再给出这位群友最近说过的话。
@@ -249,18 +270,33 @@ EXTRACT_PROMPT = """你在帮一个 QQ 群聊机器人维护它对某位群友�
 【最近说的话】
 {lines}
 
-任务：从这些话里找出「长期成立、值得记住」的新事实，或者对已有记忆的更新。
+任务：只从「这位群友自己说的话」里找长期成立的事实，或对已有记忆的更新。
 
-判断标准：
-- 只记说话人自己的事：身份职业、常住地、宠物、喜欢/讨厌、长期习惯、最近在做的事、人际关系
-- 心情、玩笑、接梗、对别人的评论、一次性的事不记；带「今天/昨天/刚才」的临时状态不记
-- 「在打排位」「在赶稿」这类进行中的事记为 activity，会过期但值得记
-- value 写简短自然的短语（15 字以内），可以浓缩原话，不必逐字抄
-- 【已记住】里仍然正确的内容不要重复输出；只有实质变化才输出新值
+值得记（slot 必须配对，别把身份记成 activity）：
+- identity：身份、职业、专业、学校 → 「大专学生」「铁路学校铁供专业」
+- location：常住地、上学地 → 「在东北上学」「广东」
+- pet：养的宠物 → 「猫叫阿灰」
+- relation：家人、室友、对象 → 「妈妈开公司」
+- like / dislike：长期喜好 → 「边狱巴士」「兽人周边」
+- habit：反复出现的习惯，要从多句话看出来 → 「四到五天洗一次澡」
+- activity：正在做、还会持续一阵的事 → 「在玩情景巴士」
+- plan：说了具体时间的安排 → 「周五玩警觉小队」「明天有早六」，value 里必须保留那个时间词
 
-输出一个 JSON 数组，每项形如 {"slot": "槽位", "value": "事实", "ref": 原话编号}，例如：
-[{"slot": "location", "value": "南京", "ref": 3}, {"slot": "pet", "value": "一只叫阿灰的猫", "ref": 4}]
-没有值得记的就输出 []。只输出 JSON，不要输出任何解释。"""
+一律不记：
+- 一次性的事、临时状态（「今天好累」「刚才吃了面」），除非它是有日期的计划
+- 别人的事、别人的评价、群里的互动（被谁扩列、被谁夸、跟谁搭话）
+- 玩笑、接梗、复述、表情、口头禅
+- 情绪和主观感受（「想约人」「好烦」「羡慕」）
+- 已经记过且没有变化的内容
+
+写法：
+- value 用 6-15 字自然短语，不要重复词（不写「喜欢喜欢」「在在」）
+- 不要把「对方」「他」「你」写进 value，直接写事实
+- 同一件事只说一遍；两种说法只留信息量大的那种
+
+输出 JSON 数组，每项 {"slot": "槽位", "value": "事实", "ref": 原话编号}：
+[{"slot": "plan", "value": "周五玩警觉小队", "ref": 3}, {"slot": "identity", "value": "大专学生", "ref": 5}]
+没有值得记的就输出 []。只输出 JSON，不要解释。"""
 
 PROMPT_FILE = Path(os.environ.get("LTM_PROMPT", str(DATA_DIR / "ltm_prompt.txt")))
 
@@ -515,14 +551,30 @@ class Main(star.Star):
                 ("source", "ALTER TABLE facts ADD COLUMN source TEXT DEFAULT 'chat'"),
                 ("superseded_by", "ALTER TABLE facts ADD COLUMN superseded_by INTEGER"),
                 ("conf", "ALTER TABLE facts ADD COLUMN conf REAL DEFAULT 1.0"),
+                ("kind", "ALTER TABLE facts ADD COLUMN kind TEXT"),
+                ("due", "ALTER TABLE facts ADD COLUMN due REAL"),
+                ("pinned", "ALTER TABLE facts ADD COLUMN pinned INTEGER DEFAULT 0"),
             ):
                 if column not in existing:
                     con.execute(ddl)
                     logger.info(f"[ltm] schema: added column {column}")
+            # 老行没有 kind：按槽位回填一次，注入配额才能分层
+            con.execute(
+                "UPDATE facts SET kind = CASE "
+                "WHEN slot IN ('name','age','location','identity','pet',"
+                "'relation','like','dislike') THEN 'profile' "
+                "WHEN due IS NOT NULL THEN 'plan' "
+                "WHEN slot IN ('habit','activity','plan') THEN 'event' "
+                "ELSE 'other' END WHERE kind IS NULL"
+            )
             con.execute("CREATE INDEX IF NOT EXISTS idx_facts_uid ON facts(uid)")
             con.execute(
                 "CREATE INDEX IF NOT EXISTS idx_facts_live "
                 "ON facts(uid, superseded_by)"
+            )
+            con.execute(
+                "CREATE INDEX IF NOT EXISTS idx_facts_kind "
+                "ON facts(uid, kind, superseded_by)"
             )
             con.commit()
         finally:
@@ -614,8 +666,16 @@ class Main(star.Star):
             return f"{int(days // 7)}周前"
         return f"{int(days // 30)}个月前"
 
-    def _timed(self, text: str, slot: str | None, created: float, now: float) -> str:
-        """Stamp the memories whose meaning depends on when they were said."""
+    def _timed(
+        self, text: str, slot: str | None, created: float, now: float, due: float | None = None
+    ) -> str:
+        """Stamp the memories whose meaning depends on when it was said.
+
+        A plan carries its real date (「周五 11-28」) instead of 「今天」 ——
+        otherwise the bot reads a two-day-old plan as something happening now.
+        """
+        if due:
+            return f"{text}（{datetime.fromtimestamp(due).strftime('%m-%d')}）"
         if slot in TIMED_SLOTS:
             return f"{text}（{self._age_tag(created, now)}）"
         return text
@@ -625,71 +685,97 @@ class Main(star.Star):
         now = time.time()
         return [self._timed(t, s, c, now) for t, s, c in self._recent_rows(uid, limit)]
 
-    async def _recall(self, uid: str, query: str) -> list[str]:
-        """Pick memories relevant to the current message, no duplicates."""
-        now = time.time()
-        if not (query or "").strip():
-            return [
-                self._timed(t, s, c, now)
-                for t, s, c in self._recent_rows(uid, MAX_INJECTED)
-            ]
+    async def _recall(self, uid: str, query: str) -> list[dict[str, Any]]:
+        """Pick what this turn should see, quota-split between profile/event.
 
+        Returning "the newest four" is why long-term memory felt useless: a
+        fact stored months ago never surfaced, while one-off activities
+        crowded out 「住哪」「养了什么」. Profile and event now hold separate
+        quotas, and profile rows are never filtered out by age.
+        """
+        now = time.time()
         con = self._conn()
         try:
             rows = con.execute(
-                "SELECT text, emb, created, slot FROM facts "
-                "WHERE uid = ? AND superseded_by IS NULL AND created >= ? "
-                "ORDER BY created DESC LIMIT 400",
-                (uid, now - 30 * 86400),
+                "SELECT id, text, emb, created, slot, kind, due, "
+                "COALESCE(pinned, 0) FROM facts "
+                "WHERE uid = ? AND superseded_by IS NULL "
+                "ORDER BY created DESC, id DESC LIMIT 400",
+                (uid,),
             ).fetchall()
         finally:
             con.close()
-
         if not rows:
             return []
 
-        def already(label: str, picked: list[str]) -> bool:
-            """Same text, or nearly same text, is already in the block."""
-            norm = self._norm(label)
-            return any(self._similar(norm, self._norm(p)) >= 0.85 for p in picked)
+        q = (query or "").strip()
+        vectors = await self._embed([q]) if q else []
+        qv = vectors[0] if vectors else None
 
-        vectors = await self._embed([query])
-        if not vectors:
-            picked: list[str] = []
-            for text, _emb, created, slot in rows[:MAX_INJECTED]:
-                label = self._timed(text, slot, created, now)
-                if not already(label, picked):
-                    picked.append(label)
-            return picked
-
-        qv = vectors[0]
-        scored: list[tuple[float, str, str | None, float]] = []
-        for text, emb, created, slot in rows:
-            try:
-                fv = json.loads(emb) if emb else None
-            except json.JSONDecodeError:
-                fv = None
-            score = _cosine(qv, fv) if fv else 0.0
-            if score >= RECALL_MIN_SCORE:
-                scored.append((score, text, slot, created))
-
-        scored.sort(key=lambda x: x[0], reverse=True)
-        picked = []
-        for _score, text, slot, created in scored:
-            label = self._timed(text, slot, created, now)
-            if already(label, picked):
+        scored: list[dict[str, Any]] = []
+        for fid, text, emb, created, slot, kind, due, pinned in rows:
+            kind = kind or self._kind_of(slot or "", due)
+            if kind == "event" and now - created > RECALL_EVENT_DAYS * 86400:
                 continue
-            picked.append(label)
-            if len(picked) >= RECALL_TOP_K:
-                break
+            score = 0.0
+            if qv and emb:
+                try:
+                    fv = json.loads(emb)
+                except json.JSONDecodeError:
+                    fv = None
+                if fv:
+                    score = _cosine(qv, fv)
+            scored.append(
+                {
+                    "id": fid,
+                    "text": text,
+                    "slot": slot,
+                    "kind": kind,
+                    "created": created,
+                    "due": due,
+                    "pinned": pinned,
+                    "score": score,
+                }
+            )
 
-        # Always keep a few recent memories so the bot does not forget context.
-        for text, slot, created in self._recent_rows(uid, 4):
-            label = self._timed(text, slot, created, now)
-            if already(label, picked):
-                continue
-            picked.append(label)
+        def take(
+            pool: list[dict[str, Any]], limit: int, min_score: float, picked: list
+        ) -> list[dict[str, Any]]:
+            """Pick up to ``limit`` more, pinned first, then by score/date."""
+            if limit <= 0:
+                return []
+            out: list[dict[str, Any]] = []
+            pinned_rows = sorted(
+                (m for m in pool if m["pinned"]), key=lambda m: m["created"], reverse=True
+            )
+            rest = sorted(
+                (m for m in pool if not m["pinned"]),
+                # 有明确日期的计划加一点权重，别被闲聊事件的向量分数挤掉
+                key=lambda m: (m["score"] + (0.08 if m["due"] else 0), m["created"]),
+                reverse=True,
+            )
+            for mem in pinned_rows + rest:
+                if len(out) >= limit:
+                    break
+                if not mem["pinned"] and mem["score"] < min_score:
+                    continue
+                norm = self._norm(mem["text"])
+                if any(self._similar(norm, self._norm(p["text"])) >= 0.85 for p in picked + out):
+                    continue
+                out.append(mem)
+            return out
 
+        profile_pool = [m for m in scored if m["kind"] in ("profile", "other")]
+        event_pool = [m for m in scored if m["kind"] in ("event", "plan")]
+
+        picked: list[dict[str, Any]] = []
+        picked += take(profile_pool, INJECT_PROFILE, 0.0, picked)
+        picked += take(event_pool, INJECT_EVENT, RECALL_MIN_SCORE, picked)
+        # 一类不够时由另一类补位，保证至少不是空的
+        if len(picked) < MAX_INJECTED:
+            picked += take(event_pool, MAX_INJECTED - len(picked), 0.0, picked)
+        if len(picked) < MAX_INJECTED:
+            picked += take(profile_pool, MAX_INJECTED - len(picked), 0.0, picked)
         return picked[:MAX_INJECTED]
 
     # ---------- extraction ----------
@@ -825,6 +911,112 @@ class Main(star.Star):
             v = f"只{v}" if len(v) <= 6 else v
         return SLOT_TEMPLATES.get(slot, "{value}").format(value=v)
 
+    @staticmethod
+    def _clean_value(value: str) -> str:
+        """Normalise a value the model copied verbatim.
+
+        The extractor likes to keep the speaker's wording, which produced
+        entries like 「喜欢喜欢土素款袜子」「在在东北上学」「经常经常…」.
+        Collapse a repeated 1-4 char prefix and strip filler punctuation.
+        """
+        v = re.sub(r"\s+", "", (value or "").strip()).strip("。，、；;,.!！?？~～")
+        for _ in range(3):
+            m = re.match(r"^(.{1,4}?)\1", v)
+            if not m:
+                break
+            head = m.group(1)
+            if len(v) - len(head) < 2:
+                break
+            v = v[len(head):]
+        return v.strip("。，、；;,.!！?？~～")
+
+    @staticmethod
+    def _parse_due(value: str) -> float | None:
+        """Turn 「周五/明天/5号」 into a concrete deadline, or None.
+
+        A plan is not a 3-day activity: 「周五要玩警觉小队」 has to survive
+        until Friday, otherwise the bot forgets it right when it matters.
+        """
+        now = datetime.now()
+        text = value or ""
+
+        def end_of_day(days: int) -> float:
+            day = now + timedelta(days=days)
+            return day.replace(hour=23, minute=59, second=0, microsecond=0).timestamp()
+
+        m = re.search(r"大后天|后天|明天", text)
+        if m:
+            return end_of_day({"明天": 1, "后天": 2, "大后天": 3}[m.group(0)])
+
+        week = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+        m = re.search(r"(下)?(?:周|星期|礼拜)([一二三四五六日天])", text)
+        if m:
+            target = week[m.group(2)]
+            days = (target - now.weekday()) % 7
+            if m.group(1):
+                days += 7
+            elif days == 0:
+                days = 7  # 今天就是周五，说「周五」多半指下一个
+            return end_of_day(days)
+
+        m = re.search(r"(\d{1,2})\s*[号日]", text)
+        if m:
+            day = int(m.group(1))
+            if 1 <= day <= 31:
+                year, month = now.year, now.month
+                try:
+                    target = now.replace(day=day, hour=23, minute=59, second=0)
+                    if target <= now:
+                        month += 1
+                        if month > 12:
+                            month, year = 1, year + 1
+                        target = target.replace(year=year, month=month)
+                    return target.timestamp()
+                except ValueError:
+                    return None
+        return None
+
+    @staticmethod
+    def _worth_storing(slot: str, value: str) -> bool:
+        """Reject the obvious junk before it costs an embedding or a row.
+
+        Everything here is free (regex only). The extraction prompt asks for
+        the same things, but a 1.7B/9B model still slips one-offs through:
+        「明天有早六」「被本地群0.5主动扩列」「想约人」.
+        """
+        v = (value or "").strip()
+        if len(v) < 2 or len(v) > 30:
+            return False
+        if v in USELESS_VALUES:
+            return False
+        if re.fullmatch(r"[\W_]+", v):
+            return False
+        # 纯叠字/纯语气词（啊啊啊、哈哈哈）
+        if re.fullmatch(r"(.)\1{1,}", v):
+            return False
+        # 一次性临时状态：没有"要/准备/约/打算"这类计划词就不算记忆
+        if re.search(r"今天|昨天|刚才|刚刚|现在|马上|等会|一会儿|今晚|明天", v):
+            if not re.search(r"要|准备|打算|计划|约|得|会", v):
+                return False
+        # 群内被动社交事件，对当事人没有长期价值
+        if re.match(r"^(?:被|让|给).*(?:扩列|搭话|加好友|加了好友|表白|夸|@)", v):
+            return False
+        # 「想约人」「想吃面」这种没有对象的意向，一句话就过期
+        if len(v) <= 4 and re.match(r"^(?:想|要|准备|打算|觉得|感觉|好像)", v):
+            return False
+        return True
+
+    @staticmethod
+    def _kind_of(slot: str, due: float | None) -> str:
+        """Classify a fact for injection quotas."""
+        if slot in PROFILE_SLOTS:
+            return "profile"
+        if due:
+            return "plan"
+        if slot in EVENT_SLOTS:
+            return "event"
+        return "other"
+
     async def _extract(self, uid: str, lines: list[str], source: str = "scan") -> None:
         """Send one batch to the model and persist what it finds.
 
@@ -883,30 +1075,59 @@ class Main(star.Star):
         duplicates. Multi-value slots dedupe by normalised value, text
         similarity and embedding similarity, then cap per-slot rows FIFO.
         """
-        texts = [text for _s, _v, text in produced]
+        # 入库前先清洗、过滤、同批合并：这些都不花 token，也省掉一次 embedding
+        cleaned: list[tuple[str, str, str, float | None]] = []
+        for slot, value, text in produced:
+            value = self._clean_value(value)
+            if not self._worth_storing(slot, value):
+                continue
+            text = re.sub(r"\s+", "", self._render(slot, value)).strip("。，、；;,.!")
+            if not 4 <= len(text) <= MAX_FACT_CHARS:
+                continue
+            due = self._parse_due(value)
+            nv = self._norm(value)
+            merged = False
+            # 同一轮里换着说法讲同一件事（课表两条、袜子两条），只留信息量大的
+            for i, (eslot, evalue, etext, edue) in enumerate(cleaned):
+                if eslot != slot or self._similar(nv, self._norm(evalue)) < 0.6:
+                    continue
+                merged = True
+                if len(etext) < len(text):
+                    cleaned[i] = (slot, value, text, due)
+                break
+            if not merged:
+                cleaned.append((slot, value, text, due))
+        if not cleaned:
+            return
+
+        texts = [text for _s, _v, text, _d in cleaned]
         vectors = await self._embed(texts) or []
 
         con = self._conn()
         added = 0
         try:
             existing = con.execute(
-                "SELECT id, text, emb, slot, value, created FROM facts "
-                "WHERE uid = ? AND superseded_by IS NULL "
-                "ORDER BY created DESC LIMIT 300",
+                "SELECT id, text, emb, slot, value, created, due, COALESCE(pinned, 0) "
+                "FROM facts WHERE uid = ? AND superseded_by IS NULL "
+                "ORDER BY created DESC, id DESC LIMIT 300",
                 (uid,),
             ).fetchall()
             live = list(existing)
+            # id -> [created, due, pinned]，FIFO 用它按真实先后决定淘汰谁
+            meta = {r[0]: [r[5], r[6], r[7]] for r in existing}
+            pre_existing = set(meta)
             now = time.time()
 
-            for idx, (slot, value, text) in enumerate(produced):
+            for idx, (slot, value, text, due) in enumerate(cleaned):
                 vec = vectors[idx] if idx < len(vectors) else []
                 nv = self._norm(value)
                 norm_text = self._norm(text)
+                kind = self._kind_of(slot, due)
                 dup = False
                 stale: list[int] = []
 
                 if slot in SINGLE_SLOTS:
-                    for fid, old_text, _e, old_slot, old_value, _c in live:
+                    for fid, old_text, _e, old_slot, old_value, _c, _d, _p in live:
                         if old_slot != slot:
                             continue
                         ov = self._norm(old_value or old_text)
@@ -915,7 +1136,7 @@ class Main(star.Star):
                             break
                         stale.append(fid)  # 同槽位旧值一律被新值顶掉
                 else:
-                    for fid, old_text, old_emb, old_slot, old_value, _c in live:
+                    for fid, old_text, old_emb, old_slot, old_value, _c, _d, _p in live:
                         if old_slot != slot:
                             continue
                         ov = self._norm(old_value or "")
@@ -938,8 +1159,9 @@ class Main(star.Star):
                     continue
 
                 cur = con.execute(
-                    "INSERT INTO facts (uid, text, emb, created, slot, value, source, conf) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO facts "
+                    "(uid, text, emb, created, slot, value, source, conf, kind, due) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         uid,
                         text,
@@ -949,6 +1171,8 @@ class Main(star.Star):
                         value,
                         source,
                         1.0,
+                        kind,
+                        due,
                     ),
                 )
                 new_id = cur.lastrowid
@@ -959,19 +1183,39 @@ class Main(star.Star):
                         (new_id, fid),
                     )
                 live.append(
-                    (new_id, text, json.dumps(vec) if vec else None, slot, value, now)
+                    (new_id, text, json.dumps(vec) if vec else None, slot, value, now, due, 0)
                 )
+                meta[new_id] = [now, due, 0]
                 added += 1
 
-            # 多值槽位超上限：把最旧的压掉
+            # 多值槽位超上限：淘汰最旧的，但
+            #   ① 本轮刚写进来的不参与——同批 created 完全相同，按它排序会把
+            #      「刚说的」当成最旧的挤掉（「周五要玩警觉小队」就是这么没的）
+            #   ② pinned 和未来计划不淘汰
+            #   ③ 标记 EVICTED，和"真的到期"分开，界面不再统一显示已过期
             counts: dict[str, list[int]] = {}
-            for fid, _t, _e, old_slot, _v, _c in live:
+            for fid, _t, _e, old_slot, _v, _c, _d, _p in live:
                 if old_slot in MULTI_SLOTS:
                     counts.setdefault(old_slot, []).append(fid)
             for slot_ids in counts.values():
-                for fid in slot_ids[:-MULTI_SLOT_CAP] if len(slot_ids) > MULTI_SLOT_CAP else []:
+                overflow = len(slot_ids) - MULTI_SLOT_CAP
+                if overflow <= 0:
+                    continue
+                cand = [fid for fid in slot_ids if fid in pre_existing]
+                cand.sort(key=lambda fid: (meta[fid][0], fid))
+                for fid in cand:
+                    if overflow <= 0:
+                        break
+                    _created, due, pinned = meta[fid]
+                    if pinned or (due and due > now):
+                        continue
                     con.execute(
-                        "UPDATE facts SET superseded_by = -1 WHERE id = ?", (fid,)
+                        "UPDATE facts SET superseded_by = ? WHERE id = ?",
+                        (EVICTED, fid),
+                    )
+                    overflow -= 1
+                    logger.info(
+                        f"[ltm] evicted fact {fid} (slot cap {MULTI_SLOT_CAP})"
                     )
 
             con.execute(
@@ -987,38 +1231,91 @@ class Main(star.Star):
 
     # ---------- hooks ----------
 
-    @filter.on_llm_request()
+    @filter.on_llm_request(priority=1)
     async def inject_memory(
         self, event: AstrMessageEvent, req: ProviderRequest
     ) -> None:
         """Append relevant memories to the system prompt.
 
-        The block is capped twice on purpose: one line per memory (60 chars)
-        and 600 chars overall, roughly 0.6% of a 64K window.
+        Runs before the judge's timeline block (priority 1 vs its -1/0) so the
+        memory block stays background and the recent conversation remains the
+        last thing the model reads. Every line names its owner: without that
+        the bot read 「对方养了只猫叫阿灰」 as its own biography and answered
+        questions about other people with the speaker's life.
         """
-        uid = event.get_sender_id() or event.get_session_id()
+        uid = str(event.get_sender_id() or event.get_session_id() or "")
         if not uid:
             return
         query = (event.message_str or "").strip()
         memories = await self._recall(uid, query)
         if not memories:
             return
-        lines = []
+
+        now = time.time()
+        try:
+            who_name = str(event.get_sender_name() or "").strip()
+        except Exception:  # noqa: BLE001 - 昵称拿不到也不影响注入
+            who_name = ""
+        who = f"{who_name}({uid})" if who_name else uid
+
+        lines: list[str] = []
         budget = INJECT_MAX_CHARS
+        used_ids: list[int] = []
         for mem in memories:
-            line = mem if len(mem) <= INJECT_LINE_CHARS else mem[:INJECT_LINE_CHARS] + "…"
+            label = self._for_prompt(mem["text"])
+            label = self._timed(label, mem["slot"], mem["created"], now, mem["due"])
+            line = (
+                label
+                if len(label) <= INJECT_LINE_CHARS
+                else label[:INJECT_LINE_CHARS] + "…"
+            )
             if budget - len(line) < 0:
                 break
             if any(line in existing or existing in line for existing in lines):
                 continue
             lines.append(line)
+            used_ids.append(int(mem["id"]))
             budget -= len(line) + 2
         if not lines:
             return
+
         block = "\n".join(lines)
-        req.system_prompt = (req.system_prompt or "") + (
-            "\n\n[你长期记得的关于对方的事，自然地用，不要逐条复述]\n" + block
+        req.system_prompt = (req.system_prompt or "").rstrip() + (
+            f"\n\n[关于「{who}」的长期记忆 —— 这些是 TA 自己的事，不是你的经历；"
+            f"里面提到的「阿灰」才是你。只当背景，不要逐条复述；"
+            f"如果 TA 在问别人的事，别拿这些套到别人身上]\n{block}"
         )
+        self._bump_hits(used_ids)
+        logger.info(
+            f"[ltm] inject {len(lines)}/{len(memories)} mem(s) for {uid} "
+            f"({sum(len(x) for x in lines)} chars)"
+        )
+
+    @staticmethod
+    def _for_prompt(text: str) -> str:
+        """Render a stored fact for the prompt.
+
+        Stored rows all start with 「对方」; in a prompt that already names the
+        owner, repeating it only costs tokens and adds ambiguity.
+        """
+        return re.sub(r"^对方(?:的)?", "", (text or "").strip())
+
+    def _bump_hits(self, ids: list[int]) -> None:
+        """Record that these memories were actually shown to the model."""
+        if not ids:
+            return
+        con = self._conn()
+        try:
+            now = time.time()
+            con.executemany(
+                "UPDATE facts SET hits = COALESCE(hits, 0) + 1, used = ? WHERE id = ?",
+                [(now, fid) for fid in ids],
+            )
+            con.commit()
+        except sqlite3.Error as exc:
+            logger.warning(f"[ltm] hit counter failed: {exc}")
+        finally:
+            con.close()
 
     def _append_said(self, uid: str, texts: list[str]) -> list[str]:
         """Record what one person just said and return the rolling window."""
@@ -1117,7 +1414,7 @@ class Main(star.Star):
             try:
                 expired = await self._expire_once()
                 if expired:
-                    logger.info(f"[ltm] auto expire: {expired} stale memory(ies)")
+                    logger.info(f"[ltm] auto clean: {expired} memory(ies) expired/evicted")
                 purged = await self._purge_expired()
                 if purged:
                     logger.info(f"[ltm] auto purge: {purged} expired memory(ies) deleted")
@@ -1151,22 +1448,57 @@ class Main(star.Star):
         con = self._conn()
         try:
             rows = con.execute(
-                "SELECT id, slot, created FROM facts WHERE superseded_by IS NULL"
+                "SELECT id, slot, created, due, COALESCE(pinned, 0) "
+                "FROM facts WHERE superseded_by IS NULL"
             ).fetchall()
-            stale = [
-                fid
-                for fid, slot, created in rows
-                if ttl.get(str(slot) if slot else "_", 0) > 0
-                and now - created > ttl[str(slot) if slot else "_"] * 86400
-            ]
+            stale: list[int] = []
+            for fid, slot, created, due, pinned in rows:
+                if pinned:
+                    continue  # 手工置顶的条目不会被自动清理
+                if due:
+                    # 明确的未来计划：过了那一天再加一天才失效
+                    if now > float(due) + 86400:
+                        stale.append(fid)
+                    continue
+                key = str(slot) if slot else "_"
+                days = ttl.get(key, 0)
+                if days > 0 and now - created > days * 86400:
+                    stale.append(fid)
             for fid in stale:
                 con.execute(
-                    "UPDATE facts SET superseded_by = -1 WHERE id = ?", (fid,)
+                    "UPDATE facts SET superseded_by = ? WHERE id = ?", (EXPIRED, fid)
                 )
+
+            # 补汰：_store 故意不让同一批新写入互相挤掉，所以一个槽位可能
+            # 暂时超出上限（最多超出一批的量）。这里从最旧的开始收敛，
+            # 不碰过期行、置顶行和还没到期的计划。
+            dead = set(stale)
+            evicted = 0
+            buckets: dict[str, list[tuple[float, int, float | None, int]]] = {}
+            for fid, slot, created, due, pinned in rows:
+                if fid in dead or slot not in MULTI_SLOTS:
+                    continue
+                buckets.setdefault(slot, []).append((created, fid, due, pinned))
+            for items in buckets.values():
+                overflow = len(items) - MULTI_SLOT_CAP
+                if overflow <= 0:
+                    continue
+                items.sort()
+                for _created, fid, due, pinned in items:
+                    if overflow <= 0:
+                        break
+                    if pinned or (due and float(due) > now):
+                        continue
+                    con.execute(
+                        "UPDATE facts SET superseded_by = ? WHERE id = ?",
+                        (EVICTED, fid),
+                    )
+                    overflow -= 1
+                    evicted += 1
             con.commit()
         finally:
             con.close()
-        return len(stale)
+        return len(stale) + evicted
 
     async def _purge_expired(self) -> int:
         """Hard-delete memories already flagged expired (``superseded_by = -1``).
@@ -1191,7 +1523,8 @@ class Main(star.Star):
             # 先归档再删，同一个连接同一事务，避免"删了没归档"
             dead = con.execute(
                 "SELECT id, uid, text, value, slot, created, superseded_by, source "
-                "FROM facts WHERE superseded_by = -1"
+                "FROM facts WHERE superseded_by IN (?, ?)",
+                (EXPIRED, EVICTED),
             ).fetchall()
             if dead:
                 _archive_purged(dead)
@@ -1446,7 +1779,7 @@ class Main(star.Star):
             purged = await self._purge_expired()
             if expired or purged:
                 yield event.plain_result(
-                    f"清理完成：新标记 {expired} 条过期，"
+                    f"清理完成：标记 {expired} 条（过期/被挤掉），"
                     f"并从库里删掉 {purged} 条（已归档到 ltm_purged.jsonl）。"
                 )
             else:
@@ -1456,7 +1789,8 @@ class Main(star.Star):
         con = self._conn()
         try:
             rows = con.execute(
-                "SELECT text, slot, created, superseded_by FROM facts "
+                "SELECT text, slot, created, superseded_by, due, "
+                "COALESCE(pinned, 0) FROM facts "
                 "WHERE uid = ? ORDER BY created DESC LIMIT 20",
                 (uid,),
             ).fetchall()
@@ -1467,11 +1801,23 @@ class Main(star.Star):
             return
         now = time.time()
         body = "\n".join(
-            f"{i}. {self._timed(text, slot, created, now)}"
-            + ("（已过期）" if superseded else "")
-            for i, (text, slot, created, superseded) in enumerate(rows, 1)
+            f"{i}. {self._timed(text, slot, created, now, due)}"
+            + self._status_tag(superseded)
+            + ("（置顶）" if pinned else "")
+            for i, (text, slot, created, superseded, due, pinned) in enumerate(rows, 1)
         )
         yield event.plain_result(f"关于 {uid} 的记忆（共 {len(rows)} 条）：\n{body}")
+
+    @staticmethod
+    def _status_tag(superseded: int | None) -> str:
+        """Explain *why* a row is dead — expiry and eviction are different."""
+        if superseded == EXPIRED:
+            return "（已过期）"
+        if superseded == EVICTED:
+            return "（被挤掉了）"
+        if superseded:
+            return "（已被更新取代）"
+        return ""
 
     @filter.command("忘记")
     async def forget(self, event: AstrMessageEvent, keyword: str = "") -> None:
